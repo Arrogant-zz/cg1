@@ -122,10 +122,10 @@ ${stepsView({ ...i, liveTurns: live?.name === i.execName ? live.turns : null }, 
   return html`<div class="col" style="gap: 0"><div class="it hd" style="border-top: 0; padding-top: 4px"><span class="lbl">№</span><span class="lbl">Кейс · решение</span><span class="lbl">Шаги</span><span class="lbl">Итог</span><span class="lbl" style="text-align: right">Время</span></div>${rows}</div>`;
 }
 
-function prepSection(line) {
+function prepSection(line, waiting) {
   return html`<section class="sec" aria-labelledby="prep-h" style="gap: 8px">
 <div class="sec-h" style="padding-bottom: 6px"><h2 class="h2" id="prep-h">Подготовка</h2><span class="cap">до первого кейса${line.prep.durationMs !== null ? ` · ${fmtDur(line.prep.durationMs)}` : ''}</span></div>
-${line.prep.items.length ? line.prep.items.map((p) => html`<div class="okr">${mk(p.ok === null ? 'na' : p.ok)}<span>${p.text}${p.note ? html`<span class="cap"> · ${p.note}</span>` : ''}</span><span class="cap num">${fmtDate(p.ts).split(', ')[1] ?? ''}</span></div>`) : html`<div class="okr">${mk('na')}<span>Ждёт свободную сессию агента</span><span class="cap"></span></div>`}
+${line.prep.items.length ? line.prep.items.map((p) => html`<div class="okr">${mk(p.ok === null ? 'na' : p.ok)}<span>${p.text}${p.note ? html`<span class="cap"> · ${p.note}</span>` : ''}</span><span class="cap num">${fmtDate(p.ts).split(', ')[1] ?? ''}</span></div>`) : html`<div class="okr">${mk('na')}<span>${waiting?.text ?? 'Ждёт свободную сессию агента'}</span><span class="cap"></span></div>`}
 </section>`;
 }
 
@@ -425,6 +425,7 @@ export async function render(ctx) {
   const id = ctx.params[0];
   const run = await get(`/api/runs/${id}`);
   ctx.state.lastRunTitle = run.title;
+  ctx.state.queued = run.status === 'queued';
   const lineIdx = ctx.state.line && run.lines.some((l) => l.index === ctx.state.line) ? ctx.state.line : run.lines.find((l) => l.status === 'running')?.index ?? 1;
   const line = run.lines.find((l) => l.index === lineIdx);
   const running = run.status === 'running' || run.status === 'queued';
@@ -443,7 +444,7 @@ export async function render(ctx) {
   const head = html`<div class="col" style="gap: 14px">
 <nav class="crumbs" aria-label="Путь"><a href="/">Прогоны</a>${icon('chevRight', 's14')}<span>#${run.id}</span></nav>
 <header class="ph">
-<div class="ph-t"><div class="row" style="gap: 12px">${typeBadge(run.type)}${runStatus(run, statusExtra)}${sourceBadge}</div>${titleBlock(run, ctx)}${run.error ? html`<p class="lede" style="color: #4B3BA0">${run.error}</p>` : ''}</div>
+<div class="ph-t"><div class="row" style="gap: 12px">${typeBadge(run.type)}${runStatus(run, statusExtra)}${sourceBadge}</div>${titleBlock(run, ctx)}${run.status === 'queued' && run.waiting ? html`<p class="lede">${run.waiting.text}</p>` : ''}${run.error ? html`<p class="lede" style="color: #4B3BA0">${run.error}</p>` : ''}</div>
 ${headerActions(run)}
 </header>
 ${strip(run)}
@@ -455,7 +456,7 @@ ${lineTabs(run, lineIdx)}
     const total = line.items.filter((i) => i.kind === 'case').length;
     return html`${head}
 <div class="split"><div class="mn">
-${prepSection(line)}
+${prepSection(line, run.waiting)}
 <section class="sec" aria-labelledby="flow-h">
 <div class="sec-h"><h2 class="h2" id="flow-h">Ход корзины</h2><span class="cap">Готово ${done} из ${total}${line.current?.phase ? ` · сейчас: ${line.current.phase}` : ''}</span></div>
 <div class="row" style="justify-content: flex-end">${planLegend(run.type === 'training')}</div>
@@ -496,7 +497,8 @@ ${line.curatorPasses.length ? html`<div class="pass3">${line.curatorPasses.map(c
 ${snapshot(run, ctx)}`;
 }
 
-export const refreshOn = (msg, ctx) => msg.topic === `run:${ctx.params[0]}` && !ctx.state.editingTitle;
+/** Прогон в очереди ждёт другие прогоны и ручные сессии: причина ожидания меняется по их событиям. */
+export const refreshOn = (msg, ctx) => !ctx.state.editingTitle && (msg.topic === `run:${ctx.params[0]}` || (!!ctx.state.queued && msg.topic === 'runs'));
 
 /** Сохраняет изменённое название прогона; при пустом вводе на blur откатывает, а при явном сохранении показывает ошибку. */
 async function commitTitle(ctx, { fromBlur = false } = {}) {

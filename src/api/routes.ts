@@ -9,6 +9,7 @@ import { isExecName, runKey } from '../results/store.js';
 import * as v from './views.js';
 import type { RunOverrides, RunSpecInput } from '../runner/resolve.js';
 import { normalizeRunTitle } from '../runner/runner.js';
+import type { RunRecord } from '../runner/types.js';
 import type { BasketType, CuratorPolicy, Limits } from '../config/types.js';
 
 /** Номер прогона или сессии — только цифры в пределах безопасного целого: Number() принял бы «1e0» и «0x1» и округлил бы большое число. */
@@ -186,13 +187,17 @@ export function buildRoutes(app: App): Router {
     return v.preview(app, params.id, overridesOf(b.overrides ?? {}));
   });
 
-  r.get('/api/runs', () => ({
-    runs: app.runs.list().map(v.runListItem),
-    manual: app.manual
-      .list()
-      .filter((s) => s.status === 'active')
-      .map((s) => ({ ...s, execution: { pending: app.manual.liveExec(s.id)?.pendingList() ?? [] } })),
-  }));
+  const runItem = (run: RunRecord) => v.runListItem(run, app.runs.waits().get(run.id));
+  r.get('/api/runs', () => {
+    const waits = app.runs.waits();
+    return {
+      runs: app.runs.list().map((run) => v.runListItem(run, waits.get(run.id))),
+      manual: app.manual
+        .list()
+        .filter((s) => s.status === 'active')
+        .map((s) => ({ ...s, execution: { pending: app.manual.liveExec(s.id)?.pendingList() ?? [] } })),
+    };
+  });
   r.post('/api/runs/preview', async ({ body }) => {
     const b = await body();
     const overrides = overridesOf(b.overrides ?? {});
@@ -210,26 +215,26 @@ export function buildRoutes(app: App): Router {
       if (typeof b.config !== 'string') throw new HttpError(400, 'config должен быть строкой');
       if (hasSpecFields(b)) throw new HttpError(400, 'Укажите либо config, либо прямые параметры прогона (basket, agent, models)');
       const run = await app.runs.create(b.config, overrides);
-      return v.runListItem(run);
+      return runItem(run);
     }
     if (!hasSpecFields(b)) throw new HttpError(400, 'Нужно поле config или параметры прогона (basket, agent, models)');
     const run = await app.runs.createSpec(parseRunSpec(b), overrides);
-    return v.runListItem(run);
+    return runItem(run);
   });
   r.get('/api/runs/:id', async ({ params }) => {
     const run = app.runs.get(num(params.id));
-    return v.runDetail(run, await app.runs.dorun(run));
+    return v.runDetail(run, await app.runs.dorun(run), app.runs.waits().get(run.id));
   });
   r.patch('/api/runs/:id', async ({ params, body }) => {
     const id = num(params.id);
     const { title } = parseRunPatch(await body());
-    return v.runListItem(await app.runs.rename(id, title));
+    return runItem(await app.runs.rename(id, title));
   });
-  r.post('/api/runs/:id/stop', async ({ params }) => v.runListItem(await app.runs.stop(num(params.id))));
+  r.post('/api/runs/:id/stop', async ({ params }) => runItem(await app.runs.stop(num(params.id))));
   // Дозапуск завершённого прогона (решение владельца от 12.11.2026): перезапуск позиций проверки, продолжение линий обучения, переоценка.
-  r.post('/api/runs/:id/rerun', async ({ params, body }) => v.runListItem(await app.runs.dorunStart(num(params.id), 'rerun', itemsOf(await body()))));
-  r.post('/api/runs/:id/resume', async ({ params, body }) => v.runListItem(await app.runs.dorunStart(num(params.id), 'resume', linesOf(await body()))));
-  r.post('/api/runs/:id/reevaluate', async ({ params, body }) => v.runListItem(await app.runs.dorunStart(num(params.id), 'reevaluate', itemsOf(await body()))));
+  r.post('/api/runs/:id/rerun', async ({ params, body }) => runItem(await app.runs.dorunStart(num(params.id), 'rerun', itemsOf(await body()))));
+  r.post('/api/runs/:id/resume', async ({ params, body }) => runItem(await app.runs.dorunStart(num(params.id), 'resume', linesOf(await body()))));
+  r.post('/api/runs/:id/reevaluate', async ({ params, body }) => runItem(await app.runs.dorunStart(num(params.id), 'reevaluate', itemsOf(await body()))));
   r.get('/api/runs/:id/executions/:name', async ({ params }) => {
     const id = num(params.id);
     const name = execParam(params.name);

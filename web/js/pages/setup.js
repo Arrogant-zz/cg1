@@ -314,7 +314,6 @@ export async function render(ctx) {
   const payload = buildPayload(form, ctx.state.mcpTools ?? null);
   const p = await post('/api/runs/preview', payload);
   const training = form.type === 'training';
-  const ahead = p.queueAhead.length;
   const selBasket = baskets.find((b) => b.id === form.basket);
   const selAgent = dir.agents.find((a) => a.id === form.agent);
   const placeholderTitle = autoTitle(form, baskets);
@@ -384,7 +383,7 @@ ${p.ok
     ? html`<div class="soft p20" style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px">
 <div class="col" style="gap: 4px; flex: 1 1 320px">
 <span class="row m5" style="gap: 10px">${mk(true)}<span>Настройки проверены: ${p.files} ${plural(p.files, 'файл', 'файла', 'файлов')}, все ссылки разрешены</span></span>
-<span class="cap" style="padding-left: 30px">${ahead ? `Встанет в очередь после ${p.queueAhead.map((q) => `#${q.id}`).join(', ')}. ` : `Сессии агента: ${p.sessions.used} из ${p.sessions.capacity}. `}При запуске сохранится снимок настроек: правка файлов потом не изменит результат.</span>
+<span class="cap" style="padding-left: 30px">${p.waiting ? `Встанет в очередь. ${p.waiting.text}. ` : `Начнётся сразу. Сессии агента: ${p.sessions.used} из ${p.sessions.capacity}. `}При запуске сохранится снимок настроек: правка файлов потом не изменит результат.</span>
 </div>
 <div class="row" style="gap: 10px; flex-wrap: wrap">
 <button class="btn" type="button" data-action="startNext">${icon('plus')}Запустить и добавить следующий на операторе</button>

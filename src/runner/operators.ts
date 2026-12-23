@@ -99,7 +99,7 @@ export class OperatorHold {
     readonly kind: 'run' | 'manual',
     /** Кем занят оператор — для сообщения «Тестовый оператор занят …». */
     public label: string,
-    /** true — прогон может встать в очередь за другим прогоном на том же операторе (прогоны идут строго по одному). */
+    /** true — прогон может встать в очередь за другим прогоном на том же операторе (друг за другом: runner/queue.ts). */
     readonly allowRunQueue = false,
   ) {}
 
@@ -148,7 +148,7 @@ export class TestOperators implements OperatorState {
       if (!set) continue;
       for (const other of set) {
         if (other === hold) continue;
-        // Несколько прогонов могут стоять в очереди на одном операторе (выполняются строго по одному),
+        // Несколько прогонов могут стоять в очереди на одном операторе (планировщик ведёт их друг за другом),
         // но ручная сессия и дозапуск всегда исключительны.
         if (hold.kind === 'run' && hold.allowRunQueue && other.kind === 'run') continue;
         throw new HttpError(409, `Тестовый оператор занят ${other.label}: ${other.kind === 'run' ? 'дождитесь его завершения' : 'завершите её'}`);

@@ -34,11 +34,12 @@ ${lineBars(r.bars)}
 </article>`;
 }
 
-function queuedCard(r, ahead) {
+function queuedCard(r) {
   return html`<article class="soft p24" style="display: flex; flex-direction: column; gap: 18px">
 <div class="row" style="justify-content: space-between">${typeBadge(r.type)}<span class="st"><span class="dot queue"></span>В очереди${r.startAt ? ` · старт ${fmtDate(r.startAt)}` : ''}</span></div>
 <div class="col" style="gap: 4px"><a class="h3" href="/runs/${r.id}" style="text-decoration: none">#${r.id} ${r.title}</a><span class="cap mono">${runSource(r)}${r.mcpFile ? ` · MCP: ${r.mcpFile}` : ''}</span></div>
-<span class="sm t2">${ahead.length ? `Начнётся после ${ahead.map((x) => `#${x.id}`).join(', ')} · ` : 'Ждёт свободную сессию агента · '}${r.progress.total} ${plural(r.progress.total, 'решение', 'решения', 'решений')}${r.type === 'checking' ? ' · capture и curator выключены' : ''}</span>
+<span class="sm t2">${r.waiting?.text ?? 'Начинается'}</span>
+<span class="cap">${r.progress.total} ${plural(r.progress.total, 'решение', 'решения', 'решений')}${r.type === 'checking' ? ' · capture и curator выключены' : ''}</span>
 <span class="cap">Тестовый оператор: ${r.testOperator}</span>
 <div class="row" style="margin-top: auto"><button class="btn ghost" type="button" style="margin-left: -18px" data-action="stop" data-id="${r.id}">Убрать из очереди</button></div>
 </article>`;
@@ -102,9 +103,9 @@ export async function render() {
   const queued = runs.filter((r) => r.status === 'queued').sort((a, b) => a.id - b.id);
   const done = runs.filter((r) => !['running', 'queued'].includes(r.status));
   const pair = comparePair(done);
-  const now = [...active.map(runningCard), ...manual.map(manualCard), ...queued.map((r, i) => queuedCard(r, [...active, ...queued.slice(0, i)]))];
+  const now = [...active.map(runningCard), ...manual.map(manualCard), ...queued.map(queuedCard)];
   return html`<header class="ph">
-<div class="ph-t"><h1 class="h1">Прогоны</h1><p class="lede">Прогоны выполняются по одному в порядке очереди. Ручные кейсы идут в свободных сессиях, когда нет прогона с подменённым MCP.</p></div>
+<div class="ph-t"><h1 class="h1">Прогоны</h1><p class="lede">Независимые прогоны и ручные кейсы идут одновременно. Друг за другом идут прогоны на одном тестовом операторе и с разными файлами MCP. Чего ждёт прогон, написано на его карточке.</p></div>
 <div class="ph-a"><a class="btn" href="/manual">${icon('chat')}Ручной кейс</a><a class="btn pri" href="/runs/new">${icon('play')}Запустить прогон</a></div>
 </header>
 <section class="sec" aria-labelledby="now-h">

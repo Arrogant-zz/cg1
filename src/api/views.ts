@@ -6,6 +6,7 @@ import { resolveEnvRefs } from '../config/loader.js';
 import { formatOverrideDiff } from '../config/contract-override.js';
 import { basketDefaultMode, buildPlan, describePlan, effectiveMode } from '../runner/plan.js';
 import { resolveRun, resolveRunInput, type RunOverrides, type RunPreview, type RunSpecInput } from '../runner/resolve.js';
+import type { Wait } from '../runner/queue.js';
 import { stepLabel, stepsAfter } from '../runner/operators.js';
 import { computeRunMetrics } from '../metrics/builtins.js';
 import { runScore, runScoreDetail } from '../metrics/score.js';
@@ -356,6 +357,7 @@ function buildPreviewView(
     files: p.involvedFiles.length,
     queueAhead: queued.map((x) => ({ id: x.id, title: x.title, status: x.status })),
     sessions: { used: app.sessions.used, capacity: app.sessions.capacity },
+    waiting: r ? app.runs.previewWait(r) : null,
     overrides: safeOverrides,
     mcpOverride: p.mcpOverride,
     contract: r?.contract
@@ -421,7 +423,7 @@ function correctionsOf(r: RunRecord): number | null {
 /** Отметка кейса в полосе результатов: идёт, исход или пусто — ещё не начат. */
 const mark = (i: ItemRecord) => (i.status === 'running' ? 'live' : i.outcome === 'passed' ? 'ok' : i.outcome === 'failed' ? 'no' : i.outcome === 'technical' ? 'tech' : i.outcome === 'not_evaluated' ? 'na' : '');
 
-export function runListItem(r: RunRecord) {
+export function runListItem(r: RunRecord, waiting: Wait | null = null) {
   const items = r.lines.flatMap((l) => l.items.filter((i) => i.kind === 'case'));
   const line = r.lines.find((l) => l.status === 'running') ?? r.lines[0];
   const cur = line?.current;
@@ -433,6 +435,7 @@ export function runListItem(r: RunRecord) {
     title: r.title,
     type: r.type,
     status: r.status,
+    waiting,
     error: r.error,
     origin: r.origin ?? 'config',
     basketId: r.settings.basket?.id ?? null,
@@ -479,8 +482,8 @@ export function retriesOf(r: RunRecord) {
   return { attempts: items.filter((i) => i.attempts?.length && i.outcome && i.outcome !== 'technical').length, reevaluated: items.filter((i) => i.reevaluated).length };
 }
 
-export function runDetail(r: RunRecord, dorun: DorunState | null = null) {
+export function runDetail(r: RunRecord, dorun: DorunState | null = null, waiting: Wait | null = null) {
   // Балл прогона — с баллами линий и кейсов: страница берёт балл кейса по линии и индексу элемента.
   const mcpOverrideSummary = r.settings.contract?.override ? formatOverrideDiff(r.settings.contract.override.diff) : null;
-  return { ...r, origin: r.origin ?? 'config', basketId: r.settings.basket?.id ?? null, testOperatorLabel: operatorLabel(r), mcpOverrideSummary, summary: r.status === 'running' || !r.summary ? computeRunMetrics(r) : r.summary, retried: retriesOf(r), score: runScoreDetail(r), dorun };
+  return { ...r, origin: r.origin ?? 'config', basketId: r.settings.basket?.id ?? null, testOperatorLabel: operatorLabel(r), mcpOverrideSummary, summary: r.status === 'running' || !r.summary ? computeRunMetrics(r) : r.summary, retried: retriesOf(r), score: runScoreDetail(r), dorun, waiting };
 }

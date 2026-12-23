@@ -326,7 +326,7 @@ export function resolveRunSpec(
       else err(cfg.source.file, `Прогон #${want} для продолжения не найден`, 'continueFrom');
     } else {
       const lines = source.lines.slice(0, cfg.repetitions);
-      // Постановка прогонов в очередь на одного оператора разрешена (они идут строго по одному); блокирует только активная ручная сессия.
+      // Постановка прогонов в очередь на одного оператора разрешена (они идут друг за другом); блокирует только активная ручная сессия.
       const manualBusy = lines.map((l) => (l.senderId ? operators.manualHolder(l.senderId) : null)).find(Boolean);
       if (!CONTINUABLE.has(source.status)) err(cfg.source.file, `Прогон #${source.id} упал: продолжить можно завершённый, остановленный, идущий или ожидающий в очереди`, 'continueFrom');
       else if (agent && source.settings.agent.id !== agent.id) err(cfg.source.file, `Оператор прогона #${source.id} работал с агентом «${source.settings.agent.id}»: его скиллы остались там`, 'continueFrom');

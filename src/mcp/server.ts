@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ContractDef } from '../config/types.js';
 import type { Env } from '../env.js';
 import type { Execution, McpCallResult } from '../execution/execution.js';
+import { listedTools } from '../runner/queue.js';
 import { readBody } from '../util/http.js';
 import { isPlainObject, nowIso } from '../util/core.js';
 import { renderString } from '../util/template.js';
@@ -266,8 +267,7 @@ export class McpServer {
         const c = this.getContract();
         if (!c) return fail(-32603, 'Контракт инструментов не загружен');
         this.hooks.onToolsList?.();
-        // Выключенные инструменты (enabled: false) агенту не предъявляются.
-        return ok({ tools: c.tools.filter((t) => t.enabled).map((t) => t.listed) });
+        return ok({ tools: listedTools(c) });
       }
       case 'tools/call': {
         const c = this.getContract();

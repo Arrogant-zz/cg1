@@ -15,6 +15,7 @@ import { ANSWER_JUDGE_PROMPT_VERSION, JUDGE_PROMPT_VERSION, OPERATOR_CHECK_PROMP
 import { itemScores, scoringOf } from '../metrics/scoring.js';
 import { createProvider } from '../llm/provider.js';
 import { resolveRun, resolveRunInput, type ResolvedItem, type ResolvedRun, type RunOverrides, type RunPreview, type RunSpecInput } from './resolve.js';
+import { planQueue, toolsKey, type QueueEntry, type QueuePlan, type Wait } from './queue.js';
 import { runStep, stepLabel, stepsAfter, type OperatorHold } from './operators.js';
 import {
   NOTE,
@@ -79,6 +80,9 @@ interface Live {
   execs: Map<string, Execution>;
   /** Прогон взят из очереди в работу. */
   started: boolean;
+  /** Линии, которые ждут сессию агента, по порядку, и линии, которые её занимают. */
+  waiting: string[];
+  held: Set<string>;
   /** Тестовые операторы прогона заняты от запуска до конца: другой прогон или ручная сессия их не возьмут. */
   hold: OperatorHold;
   /** Дозапуск; нет — первый запуск прогона. */
@@ -112,10 +116,21 @@ interface Attempt {
   release: () => void;
 }
 
+/** Активный список инструментов: прогон или ручная сессия, по контракту которых сейчас отвечает tools/list. */
+export interface ActiveTools {
+  contract: ContractDef;
+  runId: number | null;
+  /** Имя подложенного файла MCP прогона. */
+  name: string | null;
+  session: string | null;
+}
+
 export class RunManager {
   runs = new Map<number, RunRecord>();
   private live = new Map<number, Live>();
   private timer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private closed = false;
   private saveTimers = new Map<number, NodeJS.Timeout>();
   private publishTimers = new Map<number, NodeJS.Timeout>();
   /** Отложенные сохранения журналов кейсов; ключ — «прогон/кейс». */
@@ -219,6 +234,7 @@ export class RunManager {
   }
 
   close(): void {
+    this.closed = true;
     if (this.timer) clearInterval(this.timer);
     for (const t of this.publishTimers.values()) clearTimeout(t);
     this.publishTimers.clear();
@@ -299,7 +315,7 @@ export class RunManager {
     const r = preview.resolved;
     const isUi = r.config.origin === 'ui';
     // Один диалог на оператора. Резерв — до первого await: ручная сессия на том же операторе получает 409,
-    // а очередь последовательных прогонов на одном операторе разрешена (прогоны идут строго по одному).
+    // а очередь последовательных прогонов на одном операторе разрешена (планировщик ведёт их друг за другом).
     const op = r.operator;
     const hold = app.operators.reserve(op.mode === 'continue' ? op.lines.map((l) => l.senderId) : [], 'run', 'запускаемым прогоном', { allowRunQueue: true });
     let queued = false;
@@ -383,6 +399,8 @@ export class RunManager {
         resolved: r,
         execs: new Map(),
         started: false,
+        waiting: [],
+        held: new Set(),
         hold,
         customMcp: !!r.mcpOverride,
         mcpName: r.mcpOverride?.name ?? null,
@@ -525,27 +543,29 @@ export class RunManager {
     log.info(`Прогон #${id} удалён`);
   }
 
-  /** Контракт активного сейчас прогона для tools/list (кроме переоценки без обращений к агенту). */
-  activeMcpContract(): { runId: number; contract: ContractDef; custom: boolean; name: string | null } | null {
-    for (const [runId, live] of this.live) {
-      if (!live.started || live.job?.rerun.kind === 'reevaluate') continue;
-      const c = live.resolved.contract;
-      if (c) return { runId, contract: c, custom: live.customMcp, name: live.mcpName };
-    }
-    return null;
+  /** Прогоны, которые сейчас обращаются к агенту: переоценка к нему не ходит. */
+  private activeRuns(): [number, Live][] {
+    return [...this.live].filter(([, l]) => l.started && l.job?.rerun.kind !== 'reevaluate');
   }
 
-  /** Агент запросил tools/list во время активного прогона: обновлённый список инструментов получен. */
+  /** Контракт для tools/list. Списки инструментов у всех активных прогонов и ручных сессий одинаковые: за этим следит планировщик. */
+  activeTools(): ActiveTools | null {
+    for (const [runId, live] of this.activeRuns()) {
+      if (live.resolved.contract) return { contract: live.resolved.contract, runId, name: live.mcpName, session: null };
+    }
+    const session = this.app.manual.active()[0];
+    return session ? { contract: session.contract, runId: null, name: null, session: session.key } : null;
+  }
+
+  /** Агент запросил tools/list: запрос приходит без x-task-id, поэтому список получили все активные прогоны. */
   noteToolsListed(): void {
-    for (const [runId, live] of this.live) {
-      if (!live.started || live.job?.rerun.kind === 'reevaluate') continue;
+    for (const [runId, live] of this.activeRuns()) {
       if (live.customMcp && !live.mcpListed) {
         live.mcpListed = true;
         this.app.stand.add('info', 'mcp.tools_list', `Агент запросил tools/list для прогона #${runId}${live.mcpName ? ` (${live.mcpName})` : ''}`);
       } else {
         live.mcpListed = true;
       }
-      return;
     }
   }
 
@@ -562,22 +582,6 @@ export class RunManager {
       run.warnings.push({ severity: 'warning', file: live.mcpName ?? 'contracts/tools.json', reason: msg });
       this.scheduleSave(run);
     }
-  }
-
-  /** Есть ли ещё не завершившийся исходный или более ранний прогон в очереди/работе на том же тестовом операторе. */
-  private hasPendingPredecessor(run: RunRecord): boolean {
-    if (run.settings.testOperator.mode === 'continue') {
-      const src = this.runs.get(run.settings.testOperator.run);
-      if (src && (src.status === 'queued' || src.status === 'running')) return true;
-    }
-    const senders = new Set(run.lines.map((l) => l.senderId).filter(Boolean));
-    if (!senders.size) return false;
-    for (const other of this.runs.values()) {
-      if (other.id >= run.id) continue;
-      if (other.status !== 'queued' && other.status !== 'running') continue;
-      if (other.lines.some((l) => l.senderId && senders.has(l.senderId))) return true;
-    }
-    return false;
   }
 
   /** Рекурсивно и синхронно снимает с очереди все ожидающие прогоны, продолжающие оператора sourceId. */
@@ -626,32 +630,90 @@ export class RunManager {
     }
   }
 
+  /**
+   * Раздаёт свободные сессии агента: идущим прогонам — на следующую линию, прогонам в очереди — на старт. Порядок и причины
+   * ожидания — в runner/queue.ts. Вызывается при каждом освобождении сессии, при постановке в очередь и по таймеру.
+   */
   tick(): void {
-    // Глобально выполняется не больше одного прогона в моменте (решение владельца от 28.11.2026):
-    // остальные ждут в очереди по порядку номеров.
-    if ([...this.live.values()].some((l) => l.started)) return;
-    for (const run of [...this.runs.values()].sort((a, b) => a.id - b.id)) {
-      if (run.status !== 'queued') continue;
-      const live = this.live.get(run.id);
-      if (!live || live.started) continue;
-      if (run.startAt && Date.parse(run.startAt) > Date.now()) continue;
-      // Зависимый прогон никогда не обгоняет исходный (в том числе если у исходного задан startAt в будущем).
-      if (!live.job && this.hasPendingPredecessor(run)) continue;
-      // Прогон с подменённым MCP-файлом ждёт закрытия активных ручных сессий, не перебивая их tools/list и сохраняя порядок очереди.
-      if (live.customMcp && this.app.manual.hasActive()) return;
-      live.started = true;
-      this.execute(run, live).catch((e) => {
-        log.error(`Прогон #${run.id} упал`, e);
-        run.status = 'failed';
-        run.error = errorMessage(e);
-        run.finishedAt = nowIso();
-        if (live.job) Object.assign(live.job.rerun, { status: 'failed', error: run.error, finishedAt: run.finishedAt });
-        const cancelled = !live.job ? this.detachDependents(run.id, `исходный прогон #${run.id} упал`) : [];
-        this.scheduleSave(run, true);
-        if (cancelled.length) void this.saveCancelled(cancelled);
-      });
-      return;
+    // Линии нового прогона просят сессию внутри цикла: их увидит следующий шаг этого же цикла.
+    if (this.closed || this.ticking) return;
+    this.ticking = true;
+    try {
+      for (;;) {
+        const { next } = this.plan();
+        if (next === null) return;
+        const live = this.live.get(next)!;
+        if (!live.started) this.begin(this.get(next), live);
+        const line = live.waiting.shift();
+        if (line && this.app.sessions.grant(line)) live.held.add(line);
+      }
+    } finally {
+      this.ticking = false;
     }
+  }
+
+  private begin(run: RunRecord, live: Live): void {
+    // Прогон с тем же списком инструментов уже идёт: агент мог запросить список до старта этого прогона.
+    live.mcpListed = this.activeRuns().some(([, l]) => l.mcpListed);
+    live.started = true;
+    this.execute(run, live).catch((e) => {
+      log.error(`Прогон #${run.id} упал`, e);
+      run.status = 'failed';
+      run.error = errorMessage(e);
+      run.finishedAt = nowIso();
+      if (live.job) Object.assign(live.job.rerun, { status: 'failed', error: run.error, finishedAt: run.finishedAt });
+      const cancelled = !live.job ? this.detachDependents(run.id, `исходный прогон #${run.id} упал`) : [];
+      this.scheduleSave(run, true);
+      if (cancelled.length) void this.saveCancelled(cancelled);
+    });
+  }
+
+  private plan(extra: QueueEntry[] = []): QueuePlan {
+    const { env, sessions, manual } = this.app;
+    const open = manual.active();
+    const runs = [...this.live].map(([id, l]) => this.queueEntry(this.get(id), l));
+    // Ручные сессии сначала занимают отдельные места, остальные делят с линиями прогонов.
+    const free = env.maxParallelSessions - (sessions.used - open.length) - Math.max(0, open.length - env.manualExtraSessions);
+    return planQueue({ now: Date.now(), runs: [...runs, ...extra], manual: open.map((m) => ({ key: m.key, tools: toolsKey(m.contract) })), free });
+  }
+
+  private queueEntry(run: RunRecord, live: Live): QueueEntry {
+    const kind = !live.job ? 'run' : live.job.rerun.kind === 'reevaluate' ? 'reevaluate' : 'rerun';
+    const op = run.settings.testOperator;
+    return {
+      id: run.id,
+      started: live.started,
+      kind,
+      startAt: run.startAt ? Date.parse(run.startAt) : null,
+      continueFrom: op.mode === 'continue' ? op.run : null,
+      senders: [...live.hold.ids],
+      tools: toolsKey(live.resolved.contract),
+      waiting: live.waiting.length,
+      held: live.held.size,
+    };
+  }
+
+  /** Чего ждут прогоны в очереди; прогон, который начнётся сейчас, — без причины. */
+  waits(): Map<number, Wait | null> {
+    return this.plan().waits;
+  }
+
+  /** Чего будет ждать прогон, если запустить его сейчас: для предпросмотра. */
+  previewWait(r: ResolvedRun): Wait | null {
+    const id = Number.MAX_SAFE_INTEGER;
+    const op = r.operator;
+    const entry: QueueEntry = {
+      id,
+      started: false,
+      kind: 'run',
+      startAt: r.startAt ? Date.parse(r.startAt) : null,
+      continueFrom: op.mode === 'continue' ? op.source.id : null,
+      senders: op.mode === 'continue' ? op.lines.map((l) => l.senderId) : [],
+      tools: toolsKey(r.contract),
+      waiting: 0,
+      held: 0,
+    };
+    return this.plan([entry]).waits.get(id) ?? null;
   }
 
   private async execute(run: RunRecord, live: Live): Promise<void> {
@@ -713,8 +775,10 @@ export class RunManager {
     const owner = `run-${run.id}-l${line.index}`;
     const before = line.status;
     try {
+      live.waiting.push(owner);
       await app.sessions.acquire(owner, signal);
     } catch {
+      live.waiting = live.waiting.filter((w) => w !== owner);
       // Дозапуск остановлен до сессии: линия не начиналась и остаётся какой была.
       line.status = job ? before : 'stopped';
       this.scheduleSave(run);
@@ -832,6 +896,7 @@ export class RunManager {
       await drainDeferred(true);
       line.finishedAt = nowIso();
       line.current = null;
+      live.held.delete(owner);
       app.sessions.release(owner);
       this.scheduleSave(run, true);
     }
@@ -1191,6 +1256,8 @@ export class RunManager {
       resolved: snap.resolved!,
       execs: new Map(),
       started: false,
+      waiting: [],
+      held: new Set(),
       hold,
       job: { rerun, lines: jobLines, began: false },
       customMcp,

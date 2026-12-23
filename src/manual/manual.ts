@@ -12,9 +12,11 @@ import { scoringOf } from '../metrics/scoring.js';
 import { createProvider, modelReadiness } from '../llm/provider.js';
 import { checkAllowedHost } from '../agent/client.js';
 import { resolveEnvRefs } from '../config/loader.js';
+import type { ContractDef } from '../config/types.js';
 import type { CommandName } from '../agent/commands.js';
 import type { OperatorStep, PrepItem } from '../runner/types.js';
 import { manualStep, stepLabel, type OperatorHold } from '../runner/operators.js';
+import { toolsKey } from '../runner/queue.js';
 import { sessionKey } from '../results/store.js';
 import { HttpError } from '../util/http.js';
 import { errorMessage, nowIso, randomHex, requestRef } from '../util/core.js';
@@ -92,9 +94,17 @@ export class ManualManager {
     return this.live.get(id)?.exec;
   }
 
-  /** Есть ли сейчас открытая ручная сессия: прогон с подменённым файлом MCP ждёт её закрытия. */
-  hasActive(): boolean {
-    return this.live.size > 0;
+  /** Открытые сессии и их контракт: прогон с другим списком инструментов ждёт их закрытия. */
+  active(): { key: string; contract: ContractDef }[] {
+    return [...this.live].map(([id, l]) => ({ key: sessionKey(id), contract: l.exec.contract }));
+  }
+
+  /** Список инструментов у агента общий: рядом с прогоном или сессией с другим списком новая сессия не открывается. */
+  private ensureSameTools(contract: ContractDef): void {
+    const active = this.app.runs.activeTools();
+    if (!active || toolsKey(active.contract) === toolsKey(contract)) return;
+    if (active.runId === null) throw new HttpError(409, `Открыта ручная сессия ${active.session} с прежним списком инструментов MCP, а он у агента общий: сначала завершите её`);
+    throw new HttpError(409, `Идёт прогон #${active.runId} с другим файлом MCP${active.name ? ` (${active.name})` : ''}, а список инструментов у агента общий: дождитесь его завершения`);
   }
 
   async http(id: number): Promise<unknown[]> {
@@ -111,10 +121,8 @@ export class ManualManager {
     const agent = reg.agents.get(req.agent);
     if (!agent) throw new HttpError(404, `Агент «${req.agent}» не найден`);
     if (!reg.contract) throw new HttpError(422, 'Контракт инструментов не загружен');
-    const activeMcp = app.runs.activeMcpContract();
-    if (activeMcp?.custom) {
-      throw new HttpError(409, `Идёт прогон #${activeMcp.runId} с подменённым файлом MCP${activeMcp.name ? ` (${activeMcp.name})` : ''}: дождитесь его завершения`);
-    }
+    const contract = reg.contract;
+    this.ensureSameTools(contract);
     const url = resolveEnvRefs(agent.request.url, app.env.raw);
     if (url.missing.length) throw new HttpError(422, `Не заданы переменные окружения агента: ${url.missing.join(', ')}`);
     const hostErr = checkAllowedHost(url.value, app.env.allowedHosts);
@@ -131,6 +139,13 @@ export class ManualManager {
       throw e;
     });
     const owner = `manual-${id}`;
+    try {
+      // Пока выдавался номер, мог начаться прогон с другим файлом MCP. Отсюда до live.set — один синхронный шаг.
+      this.ensureSameTools(contract);
+    } catch (e) {
+      hold.release();
+      throw e;
+    }
     if (!app.sessions.tryAcquire(owner)) {
       hold.release();
       throw new HttpError(409, `Все сессии агента заняты: ${app.sessions.used} из ${app.sessions.capacity}`);
@@ -144,7 +159,7 @@ export class ManualManager {
       id: sessionKey(id),
       mode: 'manual',
       caseDef: c,
-      contract: reg.contract,
+      contract,
       solution: null,
       basketType: null,
       senderId,
@@ -357,11 +372,11 @@ export class ManualManager {
     } finally {
       // Сессия уже закрыта и оценена: слот агента, x-task-id и тестовый оператор свободны и при отказе диска, ошибка уходит в ответ.
       this.app.bindings.unbindAll(l.exec);
-      this.app.sessions.release(l.owner);
       l.hold.release();
       this.live.delete(id);
+      // Последним: освобождение сессии сразу запускает очередь прогонов, и закрытая сессия её уже не держит.
+      this.app.sessions.release(l.owner);
       this.schedule(id, true);
-      setImmediate(() => this.app.runs.tick());
     }
     return rec;
   }

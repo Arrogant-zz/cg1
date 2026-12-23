@@ -24,7 +24,10 @@ export interface Env {
   /** Сколько следующий запрос ждёт в очереди агента за прерванным: стенд перестал ждать ответа, а агент мог продолжить работу. */
   agentBusyWaitMs: number;
   unmatchedMode: 'manual' | 'error';
+  /** Сколько линий прогонов работает с агентом одновременно. */
   maxParallelSessions: number;
+  /** Сессии ручного режима сверх maxParallelSessions: прогоны их не занимают. */
+  manualExtraSessions: number;
   requestRefSecret: string | null;
   logLevel: 'debug' | 'info' | 'warn' | 'error';
   raw: NodeJS.ProcessEnv;
@@ -81,6 +84,7 @@ export function loadEnv(e: NodeJS.ProcessEnv = process.env, cwd = process.cwd())
     agentBusyWaitMs: int(e, 'AGENT_BUSY_WAIT_MS', 900_000, 0, MAX_MS),
     unmatchedMode: unmatched === 'error' ? 'error' : 'manual',
     maxParallelSessions: int(e, 'MAX_PARALLEL_SESSIONS', 2, 1),
+    manualExtraSessions: int(e, 'MANUAL_EXTRA_SESSIONS', 1, 0),
     requestRefSecret: e.REQUEST_REF_SECRET ?? null,
     logLevel: (['debug', 'info', 'warn', 'error'].includes(level) ? level : 'info') as Env['logLevel'],
     raw: e,

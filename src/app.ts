@@ -61,13 +61,13 @@ export class App {
   constructor(public env: Env) {
     setLogLevel(env.logLevel);
     this.store = new ResultsStore(env.varDir);
-    this.sessions = new Semaphore(env.maxParallelSessions);
+    this.sessions = new Semaphore(env.maxParallelSessions + env.manualExtraSessions, () => this.runs.tick());
     this.runs = new RunManager(this);
     this.manual = new ManualManager(this);
     this.operators = new TestOperators(this.store, this.stand);
     this.mcp = new McpServer(
       env,
-      () => this.runs.activeMcpContract()?.contract ?? this.registry?.contract ?? null,
+      () => this.runs.activeTools()?.contract ?? this.registry?.contract ?? null,
       this.bindings,
       this.stand,
       VERSION,
@@ -88,7 +88,7 @@ export class App {
     await this.runs.init();
     await this.manual.init();
     await this.operators.init(this.runs.list(), this.manual.list());
-    if (this.env.maxParallelSessions > 3) this.stand.add('warn', 'sessions', `MAX_PARALLEL_SESSIONS=${this.env.maxParallelSessions}: стенд по сведениям от 15 октября выдерживает 2–3 сессии`);
+    if (this.sessions.capacity > 3) this.stand.add('warn', 'sessions', `Сессий агента может быть до ${this.sessions.capacity} (MAX_PARALLEL_SESSIONS=${this.env.maxParallelSessions}, MANUAL_EXTRA_SESSIONS=${this.env.manualExtraSessions}): стенд по сведениям от 15 октября выдерживает 2–3 сессии`);
   }
 
   async reload(): Promise<Registry> {
@@ -98,10 +98,10 @@ export class App {
     const errors = reg.issues.filter((i) => i.severity === 'error').length;
     log.info(`Настройки: ${reg.fileCount} файлов, кейсов ${reg.cases.size}, решений ${reg.solutions.size}, корзин ${reg.baskets.size}, ошибок ${errors}`);
     if (!reg.prompts) for (const i of reg.issues) if (i.file === PROMPTS_FILE) log.warn(`${i.file}: ${i.reason}. ${i.action ?? ''}`);
-    // Активный прогон работает со снимком контракта (включая tools/list), а новые и стоящие в очереди на базовом контракте — со своими снимками.
+    // Прогоны работают со снимком контракта, включая tools/list; прогон на перечитанном контракте ждёт, пока закончатся прогоны на прежнем.
     const active = this.runs.list().filter((r) => r.status === 'queued' || r.status === 'running');
     if (prev && active.length && prev.contract?.source.hash !== reg.contract?.source.hash) {
-      this.stand.add('warn', 'config.contract', `Контракт инструментов изменился, пока идут прогоны ${active.map((r) => `#${r.id}`).join(', ')}: они продолжают на контракте своего снимка, а новые прогоны и ручные сессии получат перечитанный контракт`);
+      this.stand.add('warn', 'config.contract', `Контракт инструментов изменился, пока идут прогоны ${active.map((r) => `#${r.id}`).join(', ')}: они продолжают на контракте своего снимка. Если список инструментов другой, новые прогоны на перечитанном контракте подождут их завершения, а ручная сессия до него не откроется`);
     }
     this.publish('config', 'config', { loadedAt: reg.loadedAt, errors });
     void this.checkHealth();
